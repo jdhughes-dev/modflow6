@@ -103,7 +103,7 @@ def main():
         leg.set_in_layout(False)
         fig.align_labels()
         out = HERE / "pr2986_mt3dms_long.png"
-        fig.savefig(out, dpi=200)
+        fig.savefig(out, dpi=200, transparent=False, facecolor="white")
         print(f"wrote {out}")
 
 
