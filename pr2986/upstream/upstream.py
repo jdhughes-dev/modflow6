@@ -44,16 +44,30 @@ qcell = qdarcy * delc * (top - botm)
 # at 0 mg/L wherever no other value is given, as the reference's upstream water
 CASES = {
     "ref": "Reference: full domain,\nCNC {c0:g} mg/L west of the edge",
+    "ssm1": "SSM CINFLOW {c0:g} mg/L in column 1,\nrest of column 1 at 0 mg/L",
     "cnc1": "CNC {c0:g} mg/L in column 1,\nrest of column 1 at 0 mg/L",
     "cnc2": "CNC {c0:g} mg/L in column 2,\nall of column 1 at 0 mg/L",
+    "ssmrows": "SSM CINFLOW {c0:g} mg/L in column 1,\nrest of column 1 not specified",
+    "bullet": "CNC {c0:g} mg/L in column 1,\nrest of column 1 not specified",
     "strt1": "Starting {c0:g} mg/L in column 1,\nrest of column 1 at 0 mg/L",
     "strt2": "Starting {c0:g} mg/L in column 2,\nall of column 1 at 0 mg/L",
     "src1": "SRC {c0:g} mg/L x inflow in column 1,\nrest of column 1 at 0 mg/L",
     "back": "Background {cb:g} mg/L,\nno boundary package",
     "cnc0_1": "Background {cb:g} mg/L,\nall of column 1 at 0 mg/L",
     "cnc0_2": "Background {cb:g} mg/L,\nall of column 2 at 0 mg/L",
-    "bullet": "CNC {c0:g} mg/L in column 1,\nrest of column 1 not specified",
 }
+
+
+def write_cinflow(path, rest):
+    """Append the prototype SSM GRIDDATA block (flopy does not know CINFLOW)."""
+    lines = ["", "BEGIN griddata", "  cinflow", "    INTERNAL FACTOR 1.0"]
+    for i in range(nrow):
+        vals = [1.0e30] * ncol
+        vals[icol0] = c0 if i in rows else rest
+        lines.append("      " + " ".join(f"{v:g}" for v in vals))
+    lines.append("END griddata")
+    with open(path, "a") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def build(name):
@@ -138,6 +152,8 @@ def build(name):
         sim, exgtype="GWF6-GWT6", exgmnamea="gwf", exgmnameb="gwt"
     )
     sim.write_simulation(silent=True)
+    if name in ("ssm1", "ssmrows"):
+        write_cinflow(ws / "gwt.ssm", rest=0.0 if name == "ssm1" else 1.0e30)
     proc = subprocess.run([MF6], cwd=ws, capture_output=True, text=True)
     if "Normal termination" not in proc.stdout:
         print(proc.stdout[-2000:])
@@ -153,7 +169,7 @@ def main():
     x = (np.arange(ncol) + 0.5) * delr
     y = (np.arange(nrow)[::-1] + 0.5) * delc
     with styles.USGSMap():
-        fig, axes = plt.subplots(4, 3, figsize=(7.5, 7.2), sharex=True, sharey=True,
+        fig, axes = plt.subplots(4, 3, figsize=(7.5, 7.8), sharex=True, sharey=True,
                                  layout="constrained")
         levels = np.linspace(0, 200, 21)
         for ax, (name, label) in zip(axes.flat, CASES.items()):
@@ -167,16 +183,11 @@ def main():
             ax.set_xlabel("x, in meters")
         for ax in axes[:, 0]:
             ax.set_ylabel("y, in meters")
-        for ax in axes.flat[len(CASES):]:
-            ax.set_visible(False)
-        for ax in axes[-2, 1:]:
-            ax.xaxis.set_tick_params(labelbottom=True)
-            ax.set_xlabel("x, in meters")
-        fig.colorbar(cf, ax=axes[-1, 1:], orientation="horizontal", fraction=0.5,
-                     aspect=25, label="Concentration, in mg/L")
+        fig.colorbar(cf, ax=axes, location="bottom", shrink=0.5, aspect=30,
+                     label="Concentration, in mg/L")
         fig.savefig(HERE / "upstream_maps.png", dpi=200, transparent=False)
 
-        fig, axes = plt.subplots(4, 3, figsize=(7.5, 7.2), sharex=True,
+        fig, axes = plt.subplots(4, 3, figsize=(7.5, 7.8), sharex=True,
                                  layout="constrained")
         for ax, (name, label) in zip(axes.flat, CASES.items()):
             o = res[name][1]
@@ -190,14 +201,8 @@ def main():
             ax.set_xlabel("Time, in days")
         for ax in axes[:, 0]:
             ax.set_ylabel("Concentration,\nin mg/L")
-        for ax in axes.flat[len(CASES):]:
-            ax.set_visible(False)
-        for ax in axes[-2, 1:]:
-            ax.xaxis.set_tick_params(labelbottom=True)
-            ax.set_xlabel("Time, in days")
         h, lab = axes[0, 0].get_legend_handles_labels()
-        fig.legend(h, lab, loc="center", bbox_to_anchor=(0.67, 0.12), ncol=3,
-                   fontsize=8)
+        fig.legend(h, lab, loc="outside lower center", ncol=3, fontsize=8)
         fig.savefig(HERE / "upstream_series.png", dpi=200, transparent=False)
 
 
