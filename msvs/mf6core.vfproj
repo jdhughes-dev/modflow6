@@ -591,6 +591,7 @@
 					</FileConfiguration>
 				</File>
 				<File RelativePath="..\src\Solution\NumericalSolution.f90"/>
+				<File RelativePath="..\src\Solution\OuterStall.f90"/>
 				<File RelativePath="..\src\Solution\ParallelSolution.f90">
 					<FileConfiguration Name="Debug|Win32" ExcludedFromBuild="true">
 					</FileConfiguration>

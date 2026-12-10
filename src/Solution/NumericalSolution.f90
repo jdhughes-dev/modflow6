@@ -40,6 +40,7 @@ module NumericalSolutionModule
   use LinearSolverFactory, only: create_linear_solver
   use MatrixBaseModule
   use ConvergenceSummaryModule
+  use OuterStallModule, only: outer_stalled, outer_rate
 
   implicit none
   private
@@ -164,6 +165,9 @@ module NumericalSolutionModule
     !
     ! -- adaptive time step
     real(DP), pointer :: atsfrac => null() !< adaptive time step faction
+    integer(I4B), pointer :: nrate => null() !< number of outer iterations used to estimate the rate of convergence
+    real(DP), dimension(:), pointer, contiguous :: dvmax_outer => null() !< largest dependent-variable change for each outer iteration
+    logical(LGP) :: stalled = .false. !< outer iterations ended because they stalled
     !
     ! -- linear accelerator storage
     type(ImsLinearDataType), pointer :: imslinear => null() !< IMS linear acceleration object
@@ -196,6 +200,7 @@ module NumericalSolutionModule
 
     ! 'protected' (this can be overridden)
     procedure :: sln_has_converged
+    procedure :: sln_global_dvmax
     procedure :: sln_package_convergence
     procedure :: sln_sync_newtonur_flag
     procedure :: sln_nur_has_converged
@@ -349,6 +354,7 @@ contains
     call mem_allocate(this%ptcdel0, 'PTCDEL0', this%memory_path)
     call mem_allocate(this%ptcexp, 'PTCEXP', this%memory_path)
     call mem_allocate(this%atsfrac, 'ATSFRAC', this%memory_path)
+    call mem_allocate(this%nrate, 'NRATE', this%memory_path)
     call mem_allocate(this%idv_scale, 'IDV_SCALE', this%memory_path)
     call mem_allocate(this%dscale, 'DSCALE', this%memory_path)
     !
@@ -393,6 +399,7 @@ contains
     this%ptcdel0 = DZERO
     this%ptcexp = done
     this%atsfrac = DONETHIRD
+    this%nrate = 0
     this%idv_scale = 0
     this%dscale = DONE
   end subroutine allocate_scalars
@@ -420,6 +427,7 @@ contains
     call mem_allocate(this%xtemp, this%neq, 'XTEMP', this%memory_path)
     call mem_allocate(this%dxold, this%neq, 'DXOLD', this%memory_path)
     call mem_allocate(this%hncg, 0, 'HNCG', this%memory_path)
+    call mem_allocate(this%dvmax_outer, 0, 'DVMAX_OUTER', this%memory_path)
     call mem_allocate(this%lrch, 3, 0, 'LRCH', this%memory_path)
     call mem_allocate(this%wsave, 0, 'WSAVE', this%memory_path)
     call mem_allocate(this%hchold, 0, 'HCHOLD', this%memory_path)
@@ -691,6 +699,17 @@ contains
           write (IOUT, '(3x,A,G0)') 'ADAPTIVE TIME STEP SETTING FOUND.  FRACTION &
             &OF OUTER MAXIMUM USED TO INCREASE OR DECREASE TIME STEP SIZE IS ',&
             &this%atsfrac
+        case ('ATS_STALL_ITERATIONS')
+          ival = this%parser%GetInteger()
+          if (ival < 0) then
+            write (errmsg, '(a,i0)') 'Value for ATS_STALL_ITERATIONS must be &
+              &zero or greater. Found ', ival
+            call store_error(errmsg)
+          end if
+          this%nrate = ival
+          write (iout, '(3x,a,i0)') 'NUMBER OF OUTER ITERATIONS USED TO &
+            &ESTIMATE THE RATE OF CONVERGENCE FOR A STALLED TIME STEP IS ', &
+            this%nrate
           !
           ! -- right now these are options that are only available in the
           !    development version and are not included in the documentation.
@@ -1032,6 +1051,15 @@ contains
     this%hncg = DZERO
     this%lrch = 0
 
+    ! history of the largest change for the stall check
+    if (this%nrate > 0) then
+      call mem_reallocate(this%dvmax_outer, this%mxiter, 'DVMAX_OUTER', &
+                          this%memory_path)
+      do i = 1, this%mxiter
+        this%dvmax_outer(i) = DZERO
+      end do
+    end if
+
     ! allocate space for saving solver convergence history
     if (this%iprims == PRINT_ALL .or. this%icsvinnerout > 0) then
       this%nitermax = this%linear_settings%iter1 * this%mxiter
@@ -1209,6 +1237,7 @@ contains
     call mem_deallocate(this%xtemp)
     call mem_deallocate(this%dxold)
     call mem_deallocate(this%hncg)
+    call mem_deallocate(this%dvmax_outer)
     call mem_deallocate(this%lrch)
     call mem_deallocate(this%wsave)
     call mem_deallocate(this%hchold)
@@ -1270,6 +1299,7 @@ contains
     call mem_deallocate(this%ptcdel0)
     call mem_deallocate(this%ptcexp)
     call mem_deallocate(this%atsfrac)
+    call mem_deallocate(this%nrate)
     call mem_deallocate(this%idv_scale)
     call mem_deallocate(this%dscale)
   end subroutine sln_da
@@ -1280,6 +1310,7 @@ contains
   !!
   !<
   subroutine sln_ca(this, isgcnvg, isuppress_output)
+    use TdisModule, only: kper, delt, ats
     ! -- dummy variables
     class(NumericalSolutionType) :: this !< NumericalSolutionType instance
     integer(I4B), intent(inout) :: isgcnvg !< solution group convergence flag
@@ -1293,6 +1324,7 @@ contains
 
     ! advance the models, exchanges, and solution
     call this%prepareSolve()
+    this%stalled = .false.
 
     select case (isim_mode)
     case (MVALIDATE)
@@ -1312,6 +1344,17 @@ contains
         ! exit if converged
         if (this%icnvg == 1) then
           exit outerloop
+        end if
+
+        ! exit if stalled and the time step will be retried
+        if (this%nrate > 0) then
+          if (outer_stalled(this%dvmax_outer, kiter, this%nrate, &
+                            this%mxiter, this%dvclose)) then
+            if (ats%ats_can_retry(kper, delt)) then
+              this%stalled = .true.
+              exit outerloop
+            end if
+          end if
         end if
 
       end do outerloop
@@ -1625,6 +1668,9 @@ contains
     !
     ! -- check convergence of solution
     call this%sln_get_dxmax(this%hncg(kiter), this%lrch(1, kiter))
+    if (this%nrate > 0) then
+      this%dvmax_outer(kiter) = this%sln_global_dvmax(this%hncg(kiter))
+    end if
     if (this%icnvg /= INNER_NOT_CONVERGED) then
       this%icnvg = 0
       if (this%sln_has_converged(this%hncg(kiter))) then
@@ -1861,6 +1907,10 @@ contains
     character(len=*), parameter :: fmtnocnvg = &
       "(1X,'Solution ', i0, ' did not converge for stress period ', i0, &
       &' and time step ', i0)"
+    character(len=*), parameter :: fmtstall = &
+      "(1X,'Outer iterations stopped at iteration ', i0, ' because the &
+      &rate of convergence (', G0, ') will not meet the closure criterion &
+      &within ', i0, ' outer iterations')"
     character(len=*), parameter :: fmtcnvg = &
       "(1X, I0, ' CALLS TO NUMERICAL SOLUTION ', 'IN TIME STEP ', I0, &
       &' STRESS PERIOD ',I0,/1X,I0,' TOTAL ITERATIONS')"
@@ -1885,6 +1935,10 @@ contains
       ! -- convergence was not achieved
     else
       write (iout, fmtnocnvg) this%id, kper, kstp
+      if (this%stalled) then
+        write (iout, fmtstall) kiter, &
+          outer_rate(this%dvmax_outer, kiter, this%nrate), this%mxiter
+      end if
     end if
     !
     ! -- write inner iteration convergence summary
@@ -3190,6 +3244,15 @@ contains
     end if
 
   end function sln_has_converged
+
+  !> @brief Largest absolute dependent-variable change in the solution
+  !<
+  function sln_global_dvmax(this, dvmax) result(dvmax_global)
+    class(NumericalSolutionType) :: this !< NumericalSolutionType instance
+    real(DP), intent(in) :: dvmax !< largest change on this process
+    real(DP) :: dvmax_global
+    dvmax_global = abs(dvmax)
+  end function sln_global_dvmax
 
   !> @brief Check package convergence
   !<

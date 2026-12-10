@@ -21,6 +21,7 @@ module ParallelSolutionModule
   contains
     ! override
     procedure :: sln_has_converged => par_has_converged
+    procedure :: sln_global_dvmax => par_global_dvmax
     procedure :: sln_package_convergence => par_package_convergence
     procedure :: sln_sync_newtonur_flag => par_sync_newtonur_flag
     procedure :: sln_nur_has_converged => par_nur_has_converged
@@ -63,6 +64,24 @@ contains
     call g_prof%stop(this%tmr_convergence)
 
   end function par_has_converged
+
+  !> @brief Largest absolute dependent-variable change over all processes
+  !<
+  function par_global_dvmax(this, dvmax) result(dvmax_global)
+    class(ParallelSolutionType) :: this !< parallel solution
+    real(DP), intent(in) :: dvmax !< largest change on this process
+    real(DP) :: dvmax_global
+    ! local
+    real(DP) :: dvmax_local
+    integer :: ierr
+    type(MpiWorldType), pointer :: mpi_world
+
+    mpi_world => get_mpi_world()
+    dvmax_local = abs(dvmax)
+    call MPI_Allreduce(dvmax_local, dvmax_global, 1, MPI_DOUBLE_PRECISION, &
+                       MPI_MAX, mpi_world%comm, ierr)
+    call CHECK_MPI(ierr)
+  end function par_global_dvmax
 
   function par_package_convergence(this, dpak, cpakout, iend) &
     result(icnvg_global)

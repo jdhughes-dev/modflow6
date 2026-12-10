@@ -2,7 +2,7 @@ module TestAts
   use KindModule, only: I4B, DP
   use testdrive, only: check, error_type, new_unittest, test_failed, &
                        to_string, unittest_type
-  use AdaptiveTimeStepModule, only: ats_period_ended
+  use AdaptiveTimeStepModule, only: ats_period_ended, ats_retry_delt
   implicit none
   private
   public :: collect_ats
@@ -13,7 +13,8 @@ contains
     type(unittest_type), allocatable, intent(out) :: testsuite(:)
     testsuite = [ &
                 new_unittest("period_ended", test_period_ended), &
-                new_unittest("period_ended_sweep", test_period_ended_sweep) &
+                new_unittest("period_ended_sweep", test_period_ended_sweep), &
+                new_unittest("retry_delt", test_retry_delt) &
                 ]
   end subroutine collect_ats
 
@@ -69,5 +70,27 @@ contains
       end do
     end do
   end subroutine test_period_ended_sweep
+
+  !> @brief A failed step is retried with the step divided by DTFAILADJ, unless
+  !! DTFAILADJ is not greater than one or the retried step is below DTMIN
+  !<
+  subroutine test_retry_delt(error)
+    type(error_type), allocatable, intent(out) :: error
+
+    call check(error, ats_retry_delt(10.0_DP, 5.0_DP, 1.0_DP) == 2.0_DP, &
+               'ordinary cut')
+    if (allocated(error)) return
+    call check(error, ats_retry_delt(5.0_DP, 5.0_DP, 1.0_DP) == 1.0_DP, &
+               'cut to dtmin')
+    if (allocated(error)) return
+    call check(error, ats_retry_delt(4.0_DP, 5.0_DP, 1.0_DP) == 0.0_DP, &
+               'cut below dtmin')
+    if (allocated(error)) return
+    call check(error, ats_retry_delt(10.0_DP, 1.0_DP, 1.0_DP) == 0.0_DP, &
+               'dtfailadj of one')
+    if (allocated(error)) return
+    call check(error, ats_retry_delt(10.0_DP, 0.0_DP, 1.0_DP) == 0.0_DP, &
+               'dtfailadj not set')
+  end subroutine test_retry_delt
 
 end module TestAts

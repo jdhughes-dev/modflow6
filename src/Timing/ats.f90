@@ -15,6 +15,7 @@ module AdaptiveTimeStepModule
 
   public :: AtsType
   public :: ats_period_ended
+  public :: ats_retry_delt
 
   type :: AtsType
     integer(I4B), pointer :: nper => null() !< set equal to nper
@@ -35,6 +36,7 @@ module AdaptiveTimeStepModule
     procedure, public :: ats_submit_delt
     procedure, public :: ats_set_delt
     procedure, public :: ats_reset_delt
+    procedure, public :: ats_can_retry
     procedure, public :: ats_period_message
     procedure, public :: ats_set_endofperiod
     procedure, public :: ats_da
@@ -616,28 +618,52 @@ contains
     ! -- local
     integer(I4B) :: n
     real(DP) :: delt_temp
-    real(DP) :: tsfact
     ! -- formats
     character(len=*), parameter :: fmttsi = &
       "(1X, 'Failed solution for step ', i0, ' and period ', i0, &
       &' will be retried using time step of ', G15.7)"
     if (this%isAdaptivePeriod(kper)) then
       if (lastStepFailed /= 0) then
-        delt_temp = delt
         n = this%kperats(kper)
-        tsfact = this%dtfailadj(n)
-        if (tsfact > DONE) then
-          delt_temp = delt / tsfact
-          if (delt_temp >= this%dtmin(n)) then
-            finishedTrying = .false.
-            delt = delt_temp
-            write (iout, fmttsi) kstp, kper, delt
-          end if
+        delt_temp = ats_retry_delt(delt, this%dtfailadj(n), this%dtmin(n))
+        if (delt_temp > DZERO) then
+          finishedTrying = .false.
+          delt = delt_temp
+          write (iout, fmttsi) kstp, kper, delt
         end if
-
       end if
     end if
   end subroutine ats_reset_delt
+
+  !> @brief Determine if a failed time step will be retried
+  !<
+  function ats_can_retry(this, kper, delt) result(lv)
+    class(AtsType) :: this
+    integer(I4B), intent(in) :: kper !< stress period
+    real(DP), intent(in) :: delt !< length of the current time step
+    logical(LGP) :: lv
+    integer(I4B) :: n
+    lv = .false.
+    if (this%isAdaptivePeriod(kper)) then
+      n = this%kperats(kper)
+      lv = ats_retry_delt(delt, this%dtfailadj(n), this%dtmin(n)) > DZERO
+    end if
+  end function ats_can_retry
+
+  !> @brief Length of the retried time step, or zero if there is no retry
+  !<
+  pure function ats_retry_delt(delt, dtfailadj, dtmin) result(dt)
+    real(DP), intent(in) :: delt !< length of the failed time step
+    real(DP), intent(in) :: dtfailadj !< divisor for a failed time step
+    real(DP), intent(in) :: dtmin !< minimum time step length
+    real(DP) :: dt
+    dt = DZERO
+    if (dtfailadj > DONE) then
+      if (delt / dtfailadj >= dtmin) then
+        dt = delt / dtfailadj
+      end if
+    end if
+  end function ats_retry_delt
 
   !> @brief Determine if the period has ended
   !!
