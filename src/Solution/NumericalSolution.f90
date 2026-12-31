@@ -59,6 +59,16 @@ module NumericalSolutionModule
     enumerator :: PETSC_SOLVER = 2 !< PETSc linear solver
   end enum
 
+  !> @brief State of the newton step used by backtracking
+  !<
+  enum, bind(C)
+    enumerator :: STEP_NEWTON = 0 !< not under-relaxed
+    enumerator :: STEP_UNDER_RELAXED = 1 !< newton under-relaxation applied
+    enumerator :: STEP_CAPPED = 2 !< under-relaxed step limited by the reduced newton step
+  end enum
+
+  integer(I4B), parameter :: MAX_STALLS = 5 !< backtracking stalls in a time step before the newton step is used
+
   !> @brief Under-relaxation methods
   !<
   enum, bind(C)
@@ -98,6 +108,7 @@ module NumericalSolutionModule
     real(DP), dimension(:), pointer, contiguous :: x => null() !< dependent-variable vector values
     integer(I4B), dimension(:), pointer, contiguous :: active => null() !< active cell array
     real(DP), dimension(:), pointer, contiguous :: xtemp => null() !< temporary vector for previous dependent-variable iterate
+    real(DP), dimension(:), pointer, contiguous :: xnewton => null() !< dependent-variable before newton under-relaxation, used by backtracking
     !
     ! -- sparse matrix data
     real(DP), pointer :: theta => null() !< under-relaxation theta
@@ -123,6 +134,8 @@ module NumericalSolutionModule
     integer(I4B), pointer :: numtrack => null() !< maximum number of backtracks
     integer(I4B), pointer :: iprims => null() !< solver print option
     integer(I4B), pointer :: ibflag => null() !< backtracking flag (1) on (0) off
+    integer(I4B) :: istep_state = STEP_NEWTON !< state of the newton step used by backtracking
+    integer(I4B) :: stall_count = 0 !< number of backtracking stalls in the time step
     integer(I4B), dimension(:, :), pointer, contiguous :: lrch => null() !< location of the largest dependent-variable change at the end of a Picard iteration
     real(DP), dimension(:), pointer, contiguous :: hncg => null() !< largest dependent-variable change at the end of a Picard iteration
     real(DP), dimension(:), pointer, contiguous :: dxold => null() !< DBD under-relaxation previous dependent-variable change
@@ -212,6 +225,7 @@ module NumericalSolutionModule
     procedure :: sln_backtracking_xupdate
     procedure :: get_backtracking_flag
     procedure :: apply_backtracking
+    procedure, private :: restart_backtracking
     procedure :: sln_get_idvscale
     procedure :: sln_count_idvscale
     procedure :: sln_maxval
@@ -434,6 +448,7 @@ contains
     call mem_allocate(this%lrch, 3, 0, 'LRCH', this%memory_path)
     call mem_allocate(this%wsave, 0, 'WSAVE', this%memory_path)
     call mem_allocate(this%hchold, 0, 'HCHOLD', this%memory_path)
+    call mem_allocate(this%xnewton, 0, 'XNEWTON', this%memory_path)
     call mem_allocate(this%deold, 0, 'DEOLD', this%memory_path)
     call mem_allocate(this%convmodstart, this%convnmod + 1, 'CONVMODSTART', &
                       this%memory_path)
@@ -784,6 +799,9 @@ contains
         this%deold(i) = DZERO
       end do
     end if
+    if (this%numtrack > 0) then
+      call mem_reallocate(this%xnewton, this%neq, 'XNEWTON', this%name)
+    end if
     this%hncg = DZERO
     this%lrch = 0
 
@@ -971,6 +989,7 @@ contains
     call mem_deallocate(this%lrch)
     call mem_deallocate(this%wsave)
     call mem_deallocate(this%hchold)
+    call mem_deallocate(this%xnewton)
     call mem_deallocate(this%deold)
     call mem_deallocate(this%convmodstart)
     !
@@ -1512,6 +1531,13 @@ contains
                              this%x, this%xtemp, this%dxold)
       end if
       !
+      ! -- save the newton step for backtracking
+      if (this%numtrack > 0) then
+        do n = 1, this%neq
+          this%xnewton(n) = this%x(n)
+        end do
+      end if
+      !
       ! -- adjust heads by newton under-relaxation, if necessary
       inewtonur = 0
       dxmax_nur = DZERO
@@ -1526,6 +1552,8 @@ contains
       !
       ! -- synchronize Newton Under-relaxation flag
       inewtonur = this%sln_sync_newtonur_flag(inewtonur)
+      this%istep_state = STEP_NEWTON
+      if (inewtonur /= 0) this%istep_state = STEP_UNDER_RELAXED
       !
       ! -- check for convergence if newton under-relaxation applied
       if (inewtonur /= 0) then
@@ -2713,6 +2741,7 @@ contains
     !
     ! -- calculate initial l2 norm
     if (kiter == 1) then
+      this%stall_count = 0
       call this%sln_l2norm(this%res_prev)
       resin = this%res_prev
       ibflag = 0
@@ -2732,6 +2761,16 @@ contains
           !
           ! -- dependent-variable change less than dvclose
           if (btflag == 0) then
+            !
+            ! -- try again from the newton step if under-relaxed steps keep stalling
+            if (this%istep_state == STEP_UNDER_RELAXED) then
+              this%stall_count = this%stall_count + 1
+              if (this%stall_count >= MAX_STALLS .and. &
+                  nb > 1 .and. nb < this%numtrack) then
+                call this%restart_backtracking(nb - 1)
+                cycle btloop
+              end if
+            end if
             ibflag = 4
             exit btloop
           end if
@@ -2899,14 +2938,41 @@ contains
     ! local
     integer(I4B) :: n
     real(DP) :: delx
+    real(DP) :: dx
 
     do n = 1, this%neq
       if (this%active(n) < 1) cycle
-      delx = this%breduc * (this%x(n) - this%xtemp(n))
+      if (this%istep_state == STEP_CAPPED) then
+        delx = this%breduc * (this%xnewton(n) - this%xtemp(n))
+        this%xnewton(n) = this%xtemp(n) + delx
+        ! keep the under-relaxed step until the reduced newton step is smaller
+        dx = this%x(n) - this%xtemp(n)
+        if (delx * dx < DZERO .or. abs(delx) >= abs(dx)) cycle
+      else
+        delx = this%breduc * (this%x(n) - this%xtemp(n))
+      end if
       this%x(n) = this%xtemp(n) + delx
     end do
 
   end subroutine
+
+  !> @brief Restore the under-relaxed step and backtrack the newton step
+  !<
+  subroutine restart_backtracking(this, ncut)
+    class(NumericalSolutionType) :: this !< NumericalSolutionType instance
+    integer(I4B), intent(in) :: ncut !< number of reductions to undo
+    ! local
+    integer(I4B) :: n
+    real(DP) :: scale
+
+    this%istep_state = STEP_CAPPED
+    scale = this%breduc**ncut
+    do n = 1, this%neq
+      if (this%active(n) < 1) cycle
+      this%x(n) = this%xtemp(n) + (this%x(n) - this%xtemp(n)) / scale
+    end do
+
+  end subroutine restart_backtracking
 
   !> @brief Calculate the solution L-2 norm for all
   !! active cells using

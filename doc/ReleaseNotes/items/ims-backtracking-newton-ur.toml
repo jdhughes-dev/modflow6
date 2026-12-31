@@ -1,0 +1,3 @@
+section = "fixes"
+subsection = "solution"
+description = "Backtracking could accept a step that increased the residual when Newton under-relaxation had changed the step, and a simulation could then cycle without converging. When this happens five or more times in a time step, backtracking now repeats the reduction starting from the Newton step calculated before under-relaxation was applied. The number of outer iterations can increase or decrease, and results can change within the closure criteria, for models that use the NEWTON UNDER\\_RELAXATION option with backtracking."
